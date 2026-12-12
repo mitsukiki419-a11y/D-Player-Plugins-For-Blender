@@ -46,7 +46,16 @@ SCRAMBLE_K = 37
 
 
 # ---------------------------------------------------------------- container
+def strip_idance_tag(data):
+    """iDance files end with 'www.idance.co.kr' + an ID after the scrambled data."""
+    i = data.rfind(b'www.idance.co.kr')
+    if i > 0 and len(data) - i < 128:
+        return data[:i]
+    return data
+
+
 def unscramble(data):
+    data = strip_idance_tag(data)
     k = data[-1]
     g = data[:-1]
     n = len(g)
@@ -113,6 +122,15 @@ def build(verts, uvs, materials, tail=TAIL):
         out += struct.pack('<II', 0, len(idx))
         out += struct.pack('<%dH' % len(idx), *idx)
 
+    out += adjacency(verts, materials)
+    out += tail
+    return bytes(out)
+
+
+def adjacency(verts, materials):
+    """Per-position face lists + edge list that D-Player stores after the materials
+    (stages and characters alike). verts are positions used for welding (world space)."""
+    out = bytearray()
     faces_at = {}
     for mi, (_, idx) in enumerate(materials):
         for t in range(len(idx) // 3):
@@ -150,7 +168,6 @@ def build(verts, uvs, materials, tail=TAIL):
         else:
             ma, ta = fl[0]
             out += struct.pack('<HHBBHBH', a, b, 255, ma, ta, 0, 0)
-    out += tail
     return bytes(out)
 
 

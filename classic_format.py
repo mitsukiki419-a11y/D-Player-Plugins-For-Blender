@@ -128,13 +128,16 @@ def _parse_dcz_at(raw, p):
         x, y, z, par = struct.unpack_from('<4h', raw, p); p += 8
         bones.append(((x, y, z), par))
     owner = [0] * nv
+    lists = []
     for i in range(nb):
         cnt = struct.unpack_from('<H', raw, p)[0]; p += 2
-        for v in struct.unpack_from('<%dH' % cnt, raw, p):
+        lst = list(struct.unpack_from('<%dH' % cnt, raw, p))
+        for v in lst:
             if v < nv:
                 owner[v] = i
+        lists.append(lst)
         p += 2 * cnt
-    return dict(local=local, weights=weights, uvs=uvs, materials=mats, bones=bones, owner=owner)
+    return dict(local=local, weights=weights, uvs=uvs, materials=mats, bones=bones, owner=owner, lists=lists, end=p, raw=raw)
 
 
 def parse_dcz(raw):
@@ -149,6 +152,72 @@ def parse_dcz(raw):
     raise ValueError('unsupported .dcz layout (%s)' % last)
 
 
+# ---------------------------------------------------------------- finger rigs ("BNHD" hand section)
+# Newer characters (iDance 2004+, and the 2003 ones D-Player FX rigged) store a 16-joint finger rig per hand
+# after the mesh: for every vertex of the hand bone, which finger joint it belongs to.
+HAND16 = ['', 'Thumb1', 'Thumb2', 'Thumb3', 'Index1', 'Index2', 'Index3', 'Middle1', 'Middle2', 'Middle3',
+          'Ring1', 'Ring2', 'Ring3', 'Pinky1', 'Pinky2', 'Pinky3']
+HAND_BONES = {8: 'Left', 12: 'Right'}
+
+
+def parse_hands(raw, start):
+    hands = []
+    p = start
+    while len(hands) < 2:
+        at = -1
+        if hands and raw[p:p + 2] == b'\0\0' and 0x81 <= raw[p + 2] <= 0x8f:
+            at = p           # the right hand follows the left one straight away
+        else:
+            i = raw.find(b'HD', p)
+            while i >= 0 and not (i + 2 < len(raw) and 0x81 <= raw[i + 2] <= 0x8f):
+                i = raw.find(b'HD', i + 1)
+            at = i
+        if at < 0:
+            break
+        try:
+            q = at + 3
+            n = struct.unpack_from('<I', raw, q)[0]; q += 4
+            if not n or n % 3 or n > 60000:
+                p = at + 2; continue
+            nv = n // 3
+            q += n * 2
+            nn = struct.unpack_from('<I', raw, q)[0]
+            if nn != n:
+                p = at + 2; continue
+            q += 4 + nn * 4
+            c = struct.unpack_from('<I', raw, q)[0]
+            if c != nv:
+                p = at + 2; continue
+            q += 4 + c
+            q += 4 + struct.unpack_from('<I', raw, q)[0] * 4
+            q += 4 + struct.unpack_from('<I', raw, q)[0] * 4
+            nm = struct.unpack_from('<H', raw, q)[0]; q += 2
+            for _ in range(nm):
+                sl = struct.unpack_from('<H', raw, q + 2)[0]; q += 4 + sl
+                ni = struct.unpack_from('<I', raw, q + 4)[0]; q += 8 + ni * 2
+            X = struct.unpack_from('<H', raw, q)[0]; q += 2
+            if X % 3 or not 2 <= X // 3 <= 40:
+                p = at + 2; continue
+            nb = X // 3
+            bones = []
+            for _ in range(nb):
+                x, y, z, par = struct.unpack_from('<4h', raw, q); q += 8
+                bones.append(((x, y, z), par))
+            nq = struct.unpack_from('<H', raw, q)[0]; q += 2 + nq * 16
+            own = [0] * nv
+            for i in range(nb):
+                cnt = struct.unpack_from('<H', raw, q)[0]; q += 2
+                for v in struct.unpack_from('<%dH' % cnt, raw, q):
+                    if v < nv:
+                        own[v] = i
+                q += 2 * cnt
+            hands.append(dict(nv=nv, bones=bones, own=own))
+            p = q
+        except Exception:
+            p = at + 2
+    return hands
+
+
 def load_dcz(path):
     with open(path, 'rb') as f:
         d = parse_dcz(decode(f.read()))
@@ -159,10 +228,229 @@ def load_dcz(path):
         world.append((base[0] + off[0], base[1] + off[1], base[2] + off[2]))
     d['bone_world'] = world
     d['verts'] = [tuple(world[o][k] + l[k] for k in range(3)) for o, l in zip(d['owner'], d['local'])]
+    # finger rigs: joint rest positions (mm) and the finger joint of each hand vertex
+    d['hands'] = {}
+    if len(d['bones']) == 19:
+        try:
+            stored = parse_hands(d['raw'], d['end'])
+        except Exception:
+            stored = []
+        for k, hb in enumerate((8, 12)):
+            if k >= len(stored):
+                break
+            h = stored[k]
+            lst = d['lists'][hb]
+            if len(h['bones']) != 16 or h['nv'] != len(lst):
+                continue
+            joints = []
+            for i, (off, par) in enumerate(h['bones']):
+                base = world[hb] if i == 0 or par < 0 else joints[par]
+                joints.append(world[hb] if i == 0 else tuple(base[c] + off[c] for c in range(3)))
+            d['hands'][hb] = dict(joints=joints, parents=[b[1] for b in h['bones']],
+                                  finger={v: h['own'][i] for i, v in enumerate(lst) if h['own'][i]})
+    d.pop('raw', None)
     return d
 
 
-def build_dcz(bone_world, parents, verts, owner, weights, uvs, materials):
+# every original character marks its materials 0x1e (stages use 0x1a): with 0x1a the original iDance stretched
+# the fingers of a character's hand section far away
+CHAR_FLAGS = 0x1e
+
+
+def nearest_bone(world, parents, p):
+    """The classic bone a point belongs to by position: the bone whose segment (its head to its child's head, or a
+    short stub past the end bones) passes closest."""
+    kids = {}
+    for i, par in enumerate(parents):
+        if par >= 0:
+            kids.setdefault(par, []).append(i)
+    best, bd = 0, None
+    for i, h in enumerate(world):
+        ends = [world[k] for k in kids.get(i, [])]
+        if not ends:
+            par = parents[i]
+            d = [h[c] - world[par][c] for c in range(3)] if par >= 0 else [0, 100, 0]
+            L = math.sqrt(sum(x * x for x in d)) or 1.0
+            ends = [tuple(h[c] + d[c] / L * 120 for c in range(3))]
+        for e in ends:
+            ab = [e[c] - h[c] for c in range(3)]; ap = [p[c] - h[c] for c in range(3)]
+            L2 = sum(x * x for x in ab) or 1.0
+            t = max(0.0, min(1.0, sum(ab[c] * ap[c] for c in range(3)) / L2))
+            dd = sum((ap[c] - t * ab[c]) ** 2 for c in range(3))
+            if bd is None or dd < bd:
+                best, bd = i, dd
+    return best
+
+
+def spread_fingers(joints, verts, finger):
+    """A finger whose joints did not all get vertices from the weights (a rig whose finger bones are named or
+    chained differently): give its vertices to the nearest bone segment of that finger instead."""
+    finger = dict(finger)
+    for f in range(5):
+        js = [1 + f * 3 + k for k in range(3)]
+        vs = [v for v, j in finger.items() if j in js]
+        if len(vs) < 6 or all(any(finger[v] == j for v in vs) for j in js):
+            continue
+        tip = [joints[js[2]][c] + (joints[js[2]][c] - joints[js[1]][c]) for c in range(3)]
+        segs = [(joints[js[0]], joints[js[1]]), (joints[js[1]], joints[js[2]]), (joints[js[2]], tip)]
+        def dist(p, s):
+            a, b = s; ab = [b[c] - a[c] for c in range(3)]; ap = [p[c] - a[c] for c in range(3)]
+            L = sum(x * x for x in ab) or 1.0
+            t = max(0.0, min(1.0, sum(ab[c] * ap[c] for c in range(3)) / L))
+            return sum((ap[c] - t * ab[c]) ** 2 for c in range(3))
+        for v in vs:
+            finger[v] = js[min(range(3), key=lambda k: dist(verts[v], segs[k]))]
+    return finger
+
+
+def _pkey(p):
+    return (int(round(p[0] * 2)), int(round(p[1] * 2)), int(round(p[2] * 2)))
+
+
+def smooth_normals(verts, materials):
+    """Area-weighted vertex normals over the whole mesh, shared by every vertex at the same position: the hand
+    section stores its own normals, and normals from the hand's triangles alone (split at UV seams and cut off at
+    the wrist) made the hands look dark and faceted."""
+    acc = {}
+    for _, idx in materials:
+        for t in range(len(idx) // 3):
+            a, b, c = idx[3 * t:3 * t + 3]
+            pa, pb, pc = verts[a], verts[b], verts[c]
+            e1 = [pb[k] - pa[k] for k in range(3)]; e2 = [pc[k] - pa[k] for k in range(3)]
+            n = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+            for x in (a, b, c):
+                k = _pkey(verts[x]); s = acc.get(k)
+                if s is None:
+                    acc[k] = list(n)
+                else:
+                    s[0] += n[0]; s[1] += n[1]; s[2] += n[2]
+    out = []
+    for p in verts:
+        n = acc.get(_pkey(p))
+        if not n or not any(n):
+            out.append((0.0, 1.0, 0.0)); continue
+        l = math.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2)
+        out.append((n[0] / l, n[1] / l, n[2] / l))
+    return out
+
+
+def _hand_weights(h, verts, lst, own, weights):
+    """Share of its finger joint per hand vertex (the rest follows the parent joint), as iDance's own characters
+    blend: about half at each knuckle, all of it towards the middle and the tip of a segment. Every finger vertex
+    at 127 bent the knuckles like hinges on a box, leaving gaps and blocky fingers."""
+    J, P = h['joints'], h['parents']
+    kids = {}
+    for k in range(1, 16):
+        kids.setdefault(P[k], []).append(k)
+    out = []
+    for v, j in zip(lst, own):
+        if not j:
+            out.append(max(0, min(127, int(weights[v])))); continue
+        a = J[j]
+        if kids.get(j):
+            b = J[kids[j][0]]
+        else:
+            pa = J[P[j]] if P[j] > 0 else J[0]
+            b = tuple(2 * a[c] - pa[c] for c in range(3))
+        ab = [b[c] - a[c] for c in range(3)]; ap = [verts[v][c] - a[c] for c in range(3)]
+        t = sum(ab[c] * ap[c] for c in range(3)) / (sum(x * x for x in ab) or 1.0)
+        if t <= 0.15:
+            w = 63 + 125 * min(0.0, t)                      # at and behind the knuckle: half, then less
+        else:
+            w = 63 + 64 * min(1.0, (t - 0.15) / 0.3)        # ramps to all of it by 45 % along the segment
+        out.append(max(24, min(127, int(round(w)))))
+    # the same position, the same weight
+    seen = {}
+    for i, v in enumerate(lst):
+        k = (_pkey(verts[v]), own[i])
+        out[i] = seen.setdefault(k, out[i])
+    return out
+
+
+def build_hands(bone_world, verts, owner, weights, uvs, materials, hands):
+    """The "BNHD" section. hands: {hand bone index: dict(joints=[16 rest positions mm, [0] = wrist],
+    parents=[16], finger={vertex: joint 1..15})}"""
+    out = bytearray(b'BNHD')
+    smooth = smooth_normals(verts, materials)
+    masks = [bytearray((len(idx) // 3 + 7) // 8) for _, idx in materials]
+    clamp = lambda c: max(-32768, min(32767, int(round(c))))
+    for hb in (8, 12):
+        h = hands[hb]
+        lst = [v for v in range(len(verts)) if owner[v] == hb]
+        loc = {v: i for i, v in enumerate(lst)}
+        fmap = spread_fingers(h['joints'], verts, h['finger'])
+        # vertices that share a position (UV seams) must follow the same joint, or the finger tears open
+        grp = {}
+        for v in lst:
+            grp.setdefault(_pkey(verts[v]), []).append(v)
+        for vs in grp.values():
+            if len(vs) > 1:
+                js = [fmap.get(v, 0) for v in vs]
+                j = max(set(js), key=js.count)
+                for v in vs:
+                    fmap[v] = j
+        own = [fmap.get(v, 0) for v in lst]
+        hw = _hand_weights(h, verts, lst, own, weights)
+        # joint offsets as stored (relative to the parent joint), and the rounded positions they give back
+        hdb, jr = [], []
+        for i in range(16):
+            par = h['parents'][i] if i else -1
+            if i == 0:
+                hdb.append((0, 0, 0, -1)); jr.append((0, 0, 0)); continue
+            jw = h['joints'][i]; pw = h['joints'][par] if par > 0 else h['joints'][0]
+            off = tuple(clamp(jw[c] - pw[c]) for c in range(3))
+            hdb.append(off + (par if par > 0 else 0,))
+            base = jr[par] if par > 0 else (0, 0, 0)
+            jr.append(tuple(base[c] + off[c] for c in range(3)))
+        wrist = bone_world[hb]
+        V = []
+        for v, o in zip(lst, own):
+            V += [clamp(verts[v][c] - wrist[c] - jr[o][c]) for c in range(3)]
+        N = [smooth[v] for v in lst]
+        hm = []
+        for mi, (name, idx) in enumerate(materials):
+            I = []
+            for t in range(len(idx) // 3):
+                a, b, c = idx[3 * t:3 * t + 3]
+                if a not in loc or b not in loc or c not in loc:
+                    continue
+                I += [loc[a], loc[b], loc[c]]
+                masks[mi][t >> 3] |= 0x80 >> (t & 7)
+            if I:
+                hm.append((name, I))
+        out += struct.pack('<BI', 0x81, len(V)) + struct.pack('<%dh' % len(V), *V)
+        out += struct.pack('<I', 3 * len(lst))
+        for n in N:
+            l = math.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2) or 1.0
+            out += struct.pack('<3f', n[0] / l, n[1] / l, n[2] / l)
+        out += struct.pack('<I', len(lst)) + bytes(hw)
+        out += struct.pack('<I', 2 * len(lst))
+        for v in lst:
+            out += struct.pack('<2f', float(uvs[v][0]), float(uvs[v][1]))
+        out += struct.pack('<I', 2 * len(lst)) + bytes(8 * len(lst))
+        out += struct.pack('<H', len(hm))
+        for name, I in hm:
+            nb = name.encode('cp949', 'replace')
+            out += struct.pack('<HH', CHAR_FLAGS, len(nb)) + nb + struct.pack('<II', 0, len(I)) + struct.pack('<%dH' % len(I), *I)
+        out += struct.pack('<H', 48)
+        for x in hdb:
+            out += struct.pack('<4h', *x)
+        out += struct.pack('<H', 16) + struct.pack('<4f', 0, 0, 0, 1) * 16
+        for j in range(16):
+            vs = [i for i, o in enumerate(own) if o == j]
+            out += struct.pack('<H', len(vs)) + (struct.pack('<%dH' % len(vs), *vs) if vs else b'')
+        out += struct.pack('<H', 0)
+    for m in masks:
+        if any(m):
+            out += struct.pack('<I', len(m)) + bytes(m)
+        else:
+            out += struct.pack('<I', 0)
+    if len(out) > 65535:
+        raise ValueError('hand section too big')
+    return bytes(out)
+
+
+def build_dcz(bone_world, parents, verts, owner, weights, uvs, materials, hands=None):
     """bone_world: rest head of each of the 19 classic bones (mm); verts: rest positions (mm);
     owner: bone index per vertex; weights: 0..127 share of the owner (rest -> parent);
     uvs: (u, v) with v = 0 at the bottom; materials: [(texture file name, triangle indices)]"""
@@ -182,18 +470,32 @@ def build_dcz(bone_world, parents, verts, owner, weights, uvs, materials):
     out += struct.pack('<H', len(materials))
     for name, idx in materials:
         nb = name.encode('cp949', 'replace')
-        out += struct.pack('<HH', dz.MAT_FLAGS, len(nb)) + nb + struct.pack('<II', 0, len(idx))
+        out += struct.pack('<HH', CHAR_FLAGS, len(nb)) + nb + struct.pack('<II', 0, len(idx))
         out += struct.pack('<%dH' % len(idx), *idx)
     out += struct.pack('<H', 3 * len(bone_world))
     for i, b in enumerate(bone_world):
         p = parents[i]
-        pb = bone_world[p] if p >= 0 else (0, 0, 0)
+        if p < 0:
+            # the root is stored at (0, 0, 0) in every original character: the original D-Player adds this offset
+            # to the dance's own hip position, so a real hip height lifted everything on the hips a metre up
+            out += struct.pack('<4h', 0, 0, 0, p)
+            continue
+        pb = bone_world[p]
         out += struct.pack('<4h', clamp(b[0] - pb[0]), clamp(b[1] - pb[1]), clamp(b[2] - pb[2]), p)
     for i in range(len(bone_world)):
         vs = [v for v in range(nv) if owner[v] == i]
         out += struct.pack('<H', len(vs)) + (struct.pack('<%dH' % len(vs), *vs) if vs else b'')
     out += dz.adjacency(verts, materials)
-    out += dz.TAIL
+    sec = b''
+    if hands and 8 in hands and 12 in hands:
+        try:
+            sec = build_hands(bone_world, verts, owner, weights, uvs, materials, hands)
+        except ValueError:
+            sec = b''
+    if sec:
+        out += struct.pack('<H', len(sec)) + sec          # the file ends with the section, as in iDance's own
+    else:
+        out += dz.TAIL
     return bytes(out)
 
 
@@ -226,9 +528,58 @@ def parse_dmp(data):
                 x, y, z, w = struct.unpack_from('<4h', raw, q0 + ((f * nb + bi) * 4) * 2)
                 fr.append(q_norm((x / 10000.0, y / 10000.0, z / 10000.0, w / 10000.0)))
             quats.append(fr)
-        motions.append(dict(segs=max(1, segs), frames=frames, root=root, quats=quats))
+        m = dict(segs=max(1, segs), frames=frames, root=root, quats=quats)
+        fg = parse_fingers(raw, q0 + nb * frames * 8, frames)
+        if fg:
+            m['fing'] = fg
+        motions.append(m)
         p += size
     return dict(id=pid, motions=motions)
+
+
+def parse_fingers(raw, at, frames):
+    """Hand movements after a motion's bones: "MMFING" u32 size; u16 frames, u16 K; i16; K shapes x 22 i16
+    (centidegrees); 4 channels x frames i16 (per hand: shape number, or a blend in progress).
+    Returns per hand and frame (shape A, shape B, weight of B)."""
+    try:
+        if raw[at:at + 6] != b'MMFING':
+            return None
+        p = at + 10
+        fr, K = struct.unpack_from('<HH', raw, p)
+        if fr != frames or not 1 <= K <= 255:
+            return None
+        p += 6
+        shapes = [struct.unpack_from('<22h', raw, p + 44 * k) for k in range(K)]
+        p += 44 * K
+        ch = [struct.unpack_from('<%dh' % fr, raw, p + c * fr * 2) for c in range(4)]
+        hands = []
+        for h in range(2):
+            st, val = ch[h * 2], ch[h * 2 + 1]
+            A, Bs, W = [0] * fr, [0] * fr, [0.0] * fr
+            last = 0
+            for f in range(fr):
+                if st[f] >= 0:
+                    last = min(K - 1, st[f]); A[f] = Bs[f] = last; continue
+                g = f
+                while g < fr and st[g] < 0:
+                    g += 1
+                nxt = min(K - 1, max(0, st[g])) if g < fr else last
+                s, r = -st[f], max(0, val[f])
+                A[f], Bs[f], W[f] = last, nxt, s / float(s + r or 1)
+            hands.append((A, Bs, W))
+        return dict(K=K, shapes=shapes, hands=hands)
+    except Exception:
+        return None
+
+
+def finger_values(fg, f):
+    """44 finger angles (centidegrees, left 22 + right 22) of a motion's frame f."""
+    out = []
+    for A, Bs, W in fg['hands']:
+        i = min(len(A) - 1, f)
+        a, b, w = fg['shapes'][A[i]], fg['shapes'][Bs[i]], W[i]
+        out += [a[j] * (1 - w) + b[j] * w for j in range(22)]
+    return out
 
 
 def build_dmp(pool_id, motions):
@@ -247,8 +598,10 @@ def build_dmp(pool_id, motions):
                 if q[3] < 0:
                     q = tuple(-c for c in q)
                 raw += struct.pack('<4h', *[max(-10000, min(10000, int(round(c * 10000)))) for c in q])
-        body = encode(bytes(raw))
-        recs.append(struct.pack('<H', i) + b'MM' + struct.pack('<I', len(body)) + body)
+        # every original motion ends with "MMEND " and every record with "AI" u16 "EM": the original D-Player needs them
+        raw += b'MMEND '
+        body = dz.scramble(zlib.compress(bytes(raw), 6))
+        recs.append(struct.pack('<H', i) + b'MM' + struct.pack('<I', len(body)) + body + b'AI\x00\x00EM')
     out = bytearray(b'MP\x01' + struct.pack('<IH', pool_id, len(recs)))
     for r in recs:
         out += struct.pack('<I', len(r))
@@ -464,8 +817,9 @@ def build_dsq(pool_id, n_slots, slot_ms, sound=None, cam_pool_id=None):
     return zlib.compress(bytes(out), 9)
 
 
-def sample_routine(dsq, pools):
-    """Frames at 30 fps: list of (root_mm(x,y,z), [19 local quats]) - how D-Player plays the routine."""
+def sample_routine(dsq, pools, fingers=None):
+    """Frames at 30 fps: list of (root_mm(x,y,z), [19 local quats]) - how D-Player plays the routine.
+    fingers: a list that receives the 44 finger angles per frame (None where a motion has no hand movements)."""
     pieces = []
     for sl in dsq['slots']:
         pid = dsq['pools'][sl['pool']] if sl['pool'] < len(dsq['pools']) else None
@@ -507,6 +861,12 @@ def sample_routine(dsq, pools):
         qs = [q_slerp(m['quats'][fa][b], m['quats'][fb][b], w) for b in range(19)]
         r = tuple((m['root'][fa][i] * (1 - w) + m['root'][fb][i] * w) * sc for i in range(3))
         frames.append((r, qs))
+        if fingers is not None:
+            if m.get('fing'):
+                va, vb = finger_values(m['fing'], fa), finger_values(m['fing'], fb)
+                fingers.append([va[j] * (1 - w) + vb[j] * w for j in range(44)])
+            else:
+                fingers.append(None)
     return frames
 
 
